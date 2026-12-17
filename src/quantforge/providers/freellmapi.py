@@ -1,12 +1,15 @@
 """FreeLLMAPI local OpenAI-compatible gateway adapter.
 
 Only loopback URLs are accepted. Credentials are read from environment variables
-and are never written to artifacts or logs. One request is sent per call.
+and are never written to artifacts or logs. Retries are bounded and opt-in;
+ambiguous POST failures may consume quota more than once.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
@@ -27,6 +30,10 @@ def _validated_chat_completions_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/chat/completions"
 
 
+class _RetryableGatewayError(ProviderError):
+    """Transient failure eligible for an explicitly enabled retry."""
+
+
 class FreeLLMAPIProvider:
     provider_name = "freellmapi"
 
@@ -36,11 +43,15 @@ class FreeLLMAPIProvider:
         model_name: str | None = None,
         base_url: str | None = None,
         timeout_seconds: float = 45.0,
+        max_attempts: int = 1,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv("FREELLMAPI_API_KEY")
         self.model_name = model_name or os.getenv("FREELLMAPI_MODEL")
         self.base_url = base_url or os.getenv("FREELLMAPI_BASE_URL", DEFAULT_BASE_URL)
         self.timeout_seconds = timeout_seconds
+        if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
+            raise ProviderError("max_attempts must be an integer from 1 to 3")
+        self.max_attempts = max_attempts
 
         if not self.api_key:
             raise ProviderError("FREELLMAPI_API_KEY is not configured")
@@ -56,6 +67,16 @@ class FreeLLMAPIProvider:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
 
+        for attempt in range(self.max_attempts):
+            try:
+                return self._generate_once(prompt)
+            except _RetryableGatewayError:
+                if attempt + 1 >= self.max_attempts:
+                    raise
+                time.sleep(0.5 * (2 ** attempt))
+        raise AssertionError("unreachable retry state")
+
+    def _generate_once(self, prompt: str) -> ModelResponse:
         body = {
             "model": self.model_name,
             "messages": [{"role": "user", "content": prompt.strip()}],
@@ -81,16 +102,24 @@ class FreeLLMAPIProvider:
                     or response.headers.get("x-correlation-id")
                 )
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
-            raise ProviderError(f"FreeLLMAPI HTTP {exc.code}: {detail}") from None
+            # Never echo untrusted gateway bodies or credentials into reports.
+            code = exc.code
+            exc.close()
+            error_type = _RetryableGatewayError if code in {429, 502, 503, 504} else ProviderError
+            raise error_type(f"FreeLLMAPI HTTP {code}") from None
         except urllib.error.URLError as exc:
-            raise ProviderError(f"FreeLLMAPI connection error: {exc.reason}") from None
+            # Loopback connection refusal/reset and timeout may be transient.
+            transient = isinstance(exc.reason, (ConnectionError, TimeoutError))
+            error_type = _RetryableGatewayError if transient else ProviderError
+            raise error_type(f"FreeLLMAPI connection error: {type(exc.reason).__name__}") from None
+        except (http.client.RemoteDisconnected, ConnectionError):
+            raise _RetryableGatewayError("FreeLLMAPI connection interrupted") from None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ProviderError(
                 f"FreeLLMAPI returned invalid JSON: {type(exc).__name__}"
             ) from None
         except TimeoutError:
-            raise ProviderError("FreeLLMAPI request timed out") from None
+            raise _RetryableGatewayError("FreeLLMAPI request timed out") from None
 
         try:
             choice = payload["choices"][0]
